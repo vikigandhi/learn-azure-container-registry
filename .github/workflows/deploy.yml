@@ -1,0 +1,79 @@
+name: Build and deploy
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # sign in to Azure with OIDC
+  contents: read
+
+env:
+  RESOURCE_GROUP: rg-learnazure-dev-eus
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      registry: ${{ steps.acr.outputs.name }}
+      image: ${{ steps.acr.outputs.image }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: tag
+        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Find the registry
+        id: acr
+        run: |
+          NAME=$(az acr list -g "$RESOURCE_GROUP" --query "[0].name" -o tsv)
+          SERVER=$(az acr show -n "$NAME" --query loginServer -o tsv)
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "image=$SERVER/hello:${{ steps.tag.outputs.tag }}" >> "$GITHUB_OUTPUT"
+      - name: Build the image
+        run: docker build -t "${{ steps.acr.outputs.image }}" .
+      - name: Push it (main only)
+        if: github.event_name != 'pull_request'
+        run: |
+          az acr login -n "${{ steps.acr.outputs.name }}"
+          docker push "${{ steps.acr.outputs.image }}"
+
+  preview:
+    if: github.event_name == 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: What-if
+        run: |
+          az deployment group what-if -g "$RESOURCE_GROUP" -f main.bicep \
+            -p image="${{ needs.build.outputs.image }}" appVersion="${{ needs.build.outputs.tag }}" registryName="${{ needs.build.outputs.registry }}"
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy
+        run: |
+          az deployment group create -g "$RESOURCE_GROUP" -f main.bicep \
+            --name "gha-${{ github.run_number }}" \
+            -p image="${{ needs.build.outputs.image }}" appVersion="${{ needs.build.outputs.tag }}" registryName="${{ needs.build.outputs.registry }}" \
+            --query properties.outputs
